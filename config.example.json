@@ -1,10 +1,13 @@
 {
   "clawdbot_gateway_url": "http://localhost:18789",
-  "clawdbot_agent_id": "clawdbotbot",
+  "clawdbot_agent_id": "main",
   "switch_commands": ["/clawd", "/管理", "/clawdbot"],
   "exit_commands": ["/exit", "/退出", "/返回"],
-  "timeout": 60,
+  "passthrough_commands": [],
+  "timeout": 300,
   "gateway_auth_token": "",
   "default_session": "main",
-  "share_with_webui": false
+  "share_with_webui": false,
+  "study_groups": [],
+  "admin_qq_id": ""
 }

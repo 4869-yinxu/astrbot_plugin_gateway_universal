@@ -12,3 +12,5 @@ build/
 env/
 venv/
 config.json
+.pytest_cache/
+

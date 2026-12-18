@@ -1,7 +1,7 @@
 """
 OpenClaw Gateway HTTP 客户端
 
-负责与 OpenClaw Gateway 的 HTTP 通信
+负责与 OpenClaw Gateway 的 HTTP 通信（优先 /v1/responses，自动兼容回退 /v1/chat/completions）
 """
 
 import asyncio
@@ -19,6 +19,23 @@ from .response_parser import ResponseParser
 class OpenClawClient:
     """OpenClaw Gateway HTTP 客户端"""
 
+    @staticmethod
+    def _disabled_endpoint_guide(status: int) -> str:
+        return (
+            f"❌ OpenClaw Gateway 未启用 HTTP API 端点（状态码 {status}）。\n"
+            "OpenClaw 默认关闭 `POST /v1/responses`，请在 OpenClaw 配置文件（`~/.openclaw/openclaw.json`）中开启 "
+            "`gateway.http.endpoints.responses.enabled: true` 后重启 Gateway：\n"
+            "{\n"
+            '  "gateway": {\n'
+            '    "http": {\n'
+            '      "endpoints": {\n'
+            '        "responses": { "enabled": true }\n'
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "}"
+        )
+
     def __init__(
         self,
         gateway_url: str,
@@ -26,14 +43,7 @@ class OpenClawClient:
         auth_token: str = "",
         timeout: int = 300,
     ):
-        """初始化客户端
-
-        Args:
-            gateway_url: Gateway URL（不含尾部斜杠）
-            agent_id: Agent ID
-            auth_token: 认证 Token（可选）
-            timeout: 请求超时时间（秒）
-        """
+        """初始化客户端"""
         self.gateway_url = gateway_url.rstrip("/")
         self.agent_id = agent_id
         self.auth_token = auth_token
@@ -54,7 +64,7 @@ class OpenClawClient:
     def _build_payload(
         self, message: str, session_key: str, stream: bool = True
     ) -> dict[str, Any]:
-        """构建请求体"""
+        """构建 /v1/responses 请求体"""
         return {
             "model": f"openclaw:{self.agent_id}",
             "input": message,
@@ -62,28 +72,28 @@ class OpenClawClient:
             "stream": stream,
         }
 
+    def _build_chat_completions_payload(
+        self, message: str, session_key: str, stream: bool = True
+    ) -> dict[str, Any]:
+        """构建 /v1/chat/completions 回退请求体"""
+        return {
+            "model": f"openclaw:{self.agent_id}",
+            "messages": [{"role": "user", "content": message}],
+            "user": session_key,
+            "stream": stream,
+        }
+
     async def send_message(self, message: str, session_key: str) -> str | None:
-        """发送消息到 OpenClaw Gateway
-
-        使用流式响应以获取完整的工具执行结果
-
-        Args:
-            message: 用户消息
-            session_key: 会话标识符
-
-        Returns:
-            OpenClaw 返回的文本内容，失败时返回错误提示
-        """
-        # 验证消息不为空
+        """发送消息到 OpenClaw Gateway"""
         if not message or not message.strip():
             logger.warning("[OpenClawClient] 消息为空，拒绝发送")
             return "❌ 消息不能为空"
 
-        url = f"{self.gateway_url}/v1/responses"
+        responses_url = f"{self.gateway_url}/v1/responses"
         headers = self._build_headers(session_key)
         payload = self._build_payload(message, session_key, stream=True)
 
-        logger.info(f"[OpenClawClient] 📤 发送请求: {url}")
+        logger.info(f"[OpenClawClient] 📤 发送请求: {responses_url}")
         logger.debug(
             f"[OpenClawClient] 请求体: {json.dumps(payload, ensure_ascii=False)}"
         )
@@ -91,11 +101,24 @@ class OpenClawClient:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
-                    url,
+                    responses_url,
                     json=payload,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=self.timeout),
                 ) as response:
+                    if response.status in (404, 405):
+                        body_text = (await response.text()).strip()
+                        # 仅当返回明确 JSON 业务错误指出 agent 不存在时才报 Agent 错误；
+                        # 否则尝试回退到 /v1/chat/completions
+                        if self._is_explicit_agent_not_found(body_text):
+                            return f"❌ Agent {self.agent_id} 不存在或未启用: {body_text[:200]}"
+                        logger.warning(
+                            f"[OpenClawClient] /v1/responses 返回 {response.status}，尝试回退 /v1/chat/completions"
+                        )
+                        fallback_reply = await self._try_chat_completions_fallback(
+                            session, message, session_key, headers, response.status
+                        )
+                        return fallback_reply
                     return await self._handle_response(response)
 
         except asyncio.TimeoutError:
@@ -108,12 +131,44 @@ class OpenClawClient:
             logger.error(f"[OpenClawClient] 未知错误: {e}", exc_info=True)
             return f"❌ 发生错误: {str(e)}"
 
-    async def probe_gateway(self, timeout: int = 5) -> dict[str, Any]:
-        """探测 Gateway 连通性
+    @staticmethod
+    def _is_explicit_agent_not_found(body_text: str) -> bool:
+        if not body_text.startswith("{"):
+            return False
+        try:
+            parsed = json.loads(body_text)
+        except json.JSONDecodeError:
+            return False
+        raw = json.dumps(parsed, ensure_ascii=False).lower()
+        return "agent" in raw and ("not found" in raw or "不存在" in raw or "unknown agent" in raw)
 
-        Returns:
-            包含连通性、状态码、延迟、错误信息的字典
-        """
+    async def _try_chat_completions_fallback(
+        self,
+        session: aiohttp.ClientSession,
+        message: str,
+        session_key: str,
+        headers: dict[str, str],
+        original_status: int,
+    ) -> str | None:
+        chat_url = f"{self.gateway_url}/v1/chat/completions"
+        chat_payload = self._build_chat_completions_payload(
+            message, session_key, stream=True
+        )
+        async with session.post(
+            chat_url,
+            json=chat_payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=self.timeout),
+        ) as chat_resp:
+            if chat_resp.status in (404, 405):
+                logger.error(
+                    f"[OpenClawClient] /v1/responses ({original_status}) 与 /v1/chat/completions ({chat_resp.status}) 均未启用"
+                )
+                return self._disabled_endpoint_guide(original_status)
+            return await self._handle_response(chat_resp)
+
+    async def probe_gateway(self, timeout: int = 5) -> dict[str, Any]:
+        """探测 Gateway 连通性以及 /v1/responses HTTP 端点可用性"""
         probe_url = self.gateway_url
         start_time = time.perf_counter()
         result: dict[str, Any] = {
@@ -121,6 +176,9 @@ class OpenClawClient:
             "url": probe_url,
             "status": None,
             "latency_ms": None,
+            "responses_api_ready": None,
+            "responses_status": None,
+            "auth_ok": None,
             "error": "",
         }
 
@@ -135,6 +193,28 @@ class OpenClawClient:
                     result["status"] = response.status
                     result["latency_ms"] = latency_ms
                     result["ok"] = True
+
+                # 零 Token 消耗探测 POST /v1/responses 是否已启用且认证有效
+                headers = self._build_headers("probe_healthcheck")
+                async with session.post(
+                    f"{self.gateway_url}/v1/responses",
+                    json={},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as api_resp:
+                    result["responses_status"] = api_resp.status
+                    if api_resp.status in (200, 400, 422):
+                        result["responses_api_ready"] = True
+                        result["auth_ok"] = True
+                    elif api_resp.status in (401, 403):
+                        result["responses_api_ready"] = True
+                        result["auth_ok"] = False
+                        result["error"] = "Gateway 认证失败（请检查 gateway_auth_token）"
+                    elif api_resp.status in (404, 405):
+                        result["responses_api_ready"] = False
+                        result["error"] = (
+                            f"/v1/responses 未启用 (HTTP {api_resp.status})，请在 openclaw.json 开启 gateway.http.endpoints.responses.enabled: true"
+                        )
                     return result
         except asyncio.TimeoutError:
             result["error"] = f"请求超时（{timeout}秒）"
@@ -154,18 +234,16 @@ class OpenClawClient:
         if response.status == 200:
             if content_type.startswith("text/event-stream"):
                 return await self._handle_sse_response(response)
-            else:
-                return await self._handle_json_response(response)
-        elif response.status == 401:
+            return await self._handle_json_response(response)
+        if response.status in (401, 403):
             logger.error("[OpenClawClient] 认证失败")
-            return "❌ Gateway 认证失败，请检查配置"
-        elif response.status == 404:
-            logger.error(f"[OpenClawClient] Agent {self.agent_id} 不存在")
-            return f"❌ Agent {self.agent_id} 不存在或未启用"
-        else:
-            error_text = await response.text()
-            logger.error(f"[OpenClawClient] API 错误: {response.status} - {error_text}")
-            return f"❌ Gateway 错误 ({response.status}): {error_text[:200]}"
+            return "❌ Gateway 认证失败，请检查 gateway_auth_token 是否与 OpenClaw 配置的 gateway.auth.token 一致"
+        if response.status in (404, 405):
+            return self._disabled_endpoint_guide(response.status)
+
+        error_text = await response.text()
+        logger.error(f"[OpenClawClient] API 错误: {response.status} - {error_text}")
+        return f"❌ Gateway 错误 ({response.status}): {error_text[:200]}"
 
     async def _handle_sse_response(
         self, response: aiohttp.ClientResponse
@@ -177,6 +255,7 @@ class OpenClawClient:
         final_response_text = ""
         buffer = ""
         event_count = 0
+        done_received = False
 
         async for chunk in response.content.iter_any():
             if not chunk:
@@ -194,6 +273,7 @@ class OpenClawClient:
 
                 if line == "data: [DONE]":
                     logger.info("[OpenClawClient] 收到 SSE 结束标记")
+                    done_received = True
                     break
 
                 if line.startswith("data: "):
@@ -221,20 +301,20 @@ class OpenClawClient:
                     except json.JSONDecodeError as e:
                         logger.warning(f"[OpenClawClient] 解析 SSE 失败: {e}")
                         continue
+            if done_received:
+                break
 
         logger.info(
             f"[OpenClawClient] SSE 完成: 事件数={event_count}, 累计={len(accumulated_text)}, 最终={len(final_response_text)}"
         )
 
-        # 优先使用 response.completed 中的最终文本
         result_text = final_response_text if final_response_text else accumulated_text
 
         if result_text:
             logger.info(f"[OpenClawClient] ✅ 成功获取响应 (长度: {len(result_text)})")
             return result_text
-        else:
-            logger.warning("[OpenClawClient] ⚠️ 未收集到文本内容")
-            return "✅ 命令已执行完成（无文本输出）"
+        logger.warning("[OpenClawClient] ⚠️ 未收集到文本内容")
+        return "✅ 命令已执行完成（无文本输出）"
 
     async def _handle_json_response(
         self, response: aiohttp.ClientResponse
@@ -253,7 +333,6 @@ class OpenClawClient:
             logger.info(f"[OpenClawClient] ✅ 成功获取响应 (长度: {len(text)})")
             return text
 
-        # 如果响应状态是 completed，即使没有文本也返回提示
         if result.get("status") == "completed":
             return "✅ 命令已执行完成"
 

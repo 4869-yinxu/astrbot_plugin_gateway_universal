@@ -1,17 +1,17 @@
 {
   "clawdbot_gateway_url": {
     "type": "string",
-    "description": "OpenClaw Gateway URL",
+    "description": "OpenClaw Gateway URL（Docker 内通常为 http://host.docker.internal:18789）",
     "default": "http://host.docker.internal:18789"
   },
   "clawdbot_agent_id": {
     "type": "string",
-    "description": "OpenClaw Agent ID",
-    "default": "clawdbotbot"
+    "description": "OpenClaw Agent ID（OpenClaw 默认智能体为 main）",
+    "default": "main"
   },
   "gateway_auth_token": {
     "type": "string",
-    "description": "OpenClaw Gateway 认证 Token",
+    "description": "OpenClaw Gateway 认证 Token（对应 gateway.auth.token）",
     "default": ""
   },
   "switch_commands": {
@@ -24,10 +24,15 @@
     "description": "退出 OpenClaw 模式的命令列表",
     "default": ["/exit", "/退出", "/返回"]
   },
+  "passthrough_commands": {
+    "type": "list",
+    "description": "在 OpenClaw 模式下仍放行给其他 AstrBot 插件处理的命令前缀列表",
+    "default": []
+  },
   "timeout": {
     "type": "int",
     "description": "Gateway API 请求超时时间（秒）",
-    "default": 60
+    "default": 300
   },
   "default_session": {
     "type": "string",
@@ -38,5 +43,15 @@
     "type": "bool",
     "description": "是否与 OpenClaw WebUI 共享会话（启用后所有管理员共享同一会话）",
     "default": false
+  },
+  "study_groups": {
+    "type": "list",
+    "description": "学习群群号列表（在这些群内触发时将私信管理员而非群内回复）",
+    "default": []
+  },
+  "admin_qq_id": {
+    "type": "string",
+    "description": "接收学习群私信通知的管理员 QQ 号",
+    "default": ""
   }
 }

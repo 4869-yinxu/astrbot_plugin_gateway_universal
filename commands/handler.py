@@ -22,33 +22,65 @@ class CommandHandler:
         self.switch_commands = switch_commands
         self.exit_commands = exit_commands
 
+    @staticmethod
+    def _normalize_message(message: str) -> str:
+        """折叠多余的前导斜杠（例如 AstrBot 唤醒前缀导致的 //clawd -> /clawd）"""
+        msg = message.strip()
+        if msg.startswith("//"):
+            msg = "/" + msg.lstrip("/")
+        return msg
+
+    @staticmethod
+    def _candidate_tokens(commands: list[str]) -> list[str]:
+        """生成带 '/' 与去 '/' 的候选命令词，并按长度降序排列防止前缀误匹配（如 /clawd 抢匹配 /clawdbot）"""
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for raw in commands:
+            if not isinstance(raw, str):
+                continue
+            cmd = raw.strip()
+            if not cmd:
+                continue
+            base = cmd.lstrip("/")
+            if not base:
+                continue
+            for variant in (f"/{base}", base):
+                key = variant.lower()
+                if key not in seen:
+                    seen.add(key)
+                    tokens.append(variant)
+        tokens.sort(key=len, reverse=True)
+        return tokens
+
+    @staticmethod
+    def _match_prefix_with_boundary(message: str, token: str) -> str | None:
+        """若 message 以 token 开头且满足词边界（结尾或后跟空白字符），返回剩余参数文本；否则返回 None"""
+        if not message.lower().startswith(token.lower()):
+            return None
+        rest = message[len(token) :]
+        if rest and not rest[0].isspace():
+            return None
+        return rest.strip()
+
     def is_switch_command(self, message: str) -> bool:
         """检查是否为切换命令"""
-        message = message.strip()
-        for cmd in self.switch_commands:
-            if message.startswith(cmd) or message.startswith(cmd.lstrip("/")):
+        msg = self._normalize_message(message)
+        for token in self._candidate_tokens(self.switch_commands):
+            if self._match_prefix_with_boundary(msg, token) is not None:
                 return True
         return False
 
     def is_exit_command(self, message: str) -> bool:
-        """检查是否为退出命令"""
-        message = message.strip()
-        for cmd in self.exit_commands:
-            if message == cmd or message.startswith(cmd + " "):
+        """检查是否为退出命令（兼容 AstrBot 剥离前导 '/' 后的文本，如 '退出' / 'exit'）"""
+        msg = self._normalize_message(message)
+        for token in self._candidate_tokens(self.exit_commands):
+            if self._match_prefix_with_boundary(msg, token) is not None:
                 return True
         return False
 
     def is_help_command(self, message: str) -> bool:
         """检查是否为帮助命令"""
-        help_patterns = ["help", "帮助"]
-        message_lower = message.strip().lower()
-
-        for cmd in self.switch_commands:
-            cmd_base = cmd.lstrip("/")
-            for pattern in help_patterns:
-                if message_lower in [f"{cmd} {pattern}", f"{cmd_base} {pattern}"]:
-                    return True
-        return False
+        return self._match_subcommand(message, ["help", "帮助"])
 
     def is_status_command(self, message: str) -> bool:
         """检查是否为状态命令"""
@@ -64,44 +96,41 @@ class CommandHandler:
 
     def _match_subcommand(self, message: str, keywords: list[str]) -> bool:
         """检查是否匹配子命令"""
-        message_lower = message.strip().lower()
-        for cmd in self.switch_commands:
-            cmd_base = cmd.lstrip("/").lower()
-            for keyword in keywords:
-                if message_lower in [f"{cmd} {keyword}", f"{cmd_base} {keyword}"]:
-                    return True
+        msg = self._normalize_message(message)
+        keyword_set = {k.lower() for k in keywords}
+        for token in self._candidate_tokens(self.switch_commands):
+            rest = self._match_prefix_with_boundary(msg, token)
+            if rest is not None and rest.lower() in keyword_set:
+                return True
         return False
 
     def extract_message(self, message: str) -> str:
         """从消息中提取实际内容（去除命令前缀）"""
-        message = message.strip()
-        for cmd in self.switch_commands:
-            if message.startswith(cmd):
-                return message[len(cmd) :].strip()
-            cmd_no_slash = cmd.lstrip("/")
-            if message.startswith(cmd_no_slash):
-                return message[len(cmd_no_slash) :].strip()
-        return message
+        msg = self._normalize_message(message)
+        for token in self._candidate_tokens(self.switch_commands):
+            rest = self._match_prefix_with_boundary(msg, token)
+            if rest is not None:
+                return rest
+        return msg
 
     def is_session_command(self, message: str) -> bool:
         """检查是否为会话选择命令"""
-        message = message.strip().lower()
-        for cmd in self.switch_commands:
-            cmd_base = cmd.lstrip("/").lower()
-            if message.startswith(f"{cmd} session") or message.startswith(
-                f"{cmd_base} session"
-            ):
+        msg = self._normalize_message(message)
+        for token in self._candidate_tokens(self.switch_commands):
+            rest = self._match_prefix_with_boundary(msg, token)
+            if rest is not None and self._match_prefix_with_boundary(rest, "session") is not None:
                 return True
         return False
 
     def extract_session_name(self, message: str) -> str | None:
         """从消息中提取会话名称"""
-        message = message.strip()
-        for cmd in self.switch_commands:
-            patterns = [f"{cmd} session ", f"{cmd.lstrip('/')} session "]
-            for pattern in patterns:
-                if message.lower().startswith(pattern.lower()):
-                    return message[len(pattern) :].strip()
+        msg = self._normalize_message(message)
+        for token in self._candidate_tokens(self.switch_commands):
+            rest = self._match_prefix_with_boundary(msg, token)
+            if rest is not None:
+                session_arg = self._match_prefix_with_boundary(rest, "session")
+                if session_arg is not None:
+                    return session_arg or None
         return None
 
     def parse_command(self, message: str) -> tuple[str, str | None]:
@@ -149,7 +178,7 @@ class CommandHandler:
 📋 状态与自检：
   /clawd status  - 查看当前模式、会话与连接配置
   /clawd config  - 查看当前生效配置（敏感信息脱敏）
-  /clawd init    - 执行网关连通性初始化检查
+  /clawd init    - 执行网关连通性与 /v1/responses 端点检查
 
 📋 会话管理：
   /clawd session <名称> - 切换到指定会话
@@ -168,6 +197,6 @@ class CommandHandler:
 
 ⚠️ 注意：
   - 仅管理员可使用此功能
+  - 需在 OpenClaw 配置中开启 gateway.http.endpoints.responses.enabled: true
   - 不同会话的对话历史相互独立
-  - 确保 OpenClaw Gateway 正在运行
   - 长时间任务可能需要等待"""
