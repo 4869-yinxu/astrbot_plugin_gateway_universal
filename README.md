@@ -1,5 +1,12 @@
 # astrbot_plugin_gateway_universal
 
+> **新架构推荐：Lumina（直接替代 AstrBot + 网关桥接多层链路）**
+>
+> 如果你在实际使用中觉得 `QQ (OneBot) -> AstrBot -> 桥接插件 -> OpenClaw / Hermes` 链路过长、配置繁琐或容易受 AstrBot 版本升级影响，推荐直接迁移到我新开源的一体化 QQ Agent 架构 **[Lumina](https://github.com/4869-yinxu/lumina)**：
+> - 直接运行在 OneBot 11（[SnowLuma](https://github.com/4869-yinxu/SnowLuma)）之上，省去中间桥接转发层；
+> - 原生 ReAct 多步工具调用循环，内置 198 个 OneBot 动作（按风险分级 + `bge-m3` 语义按需挂载），原生支持 MCP、Skills、插件扩展；
+> - 自带多模型热切换与失败回退、Agent 定时任务、知识库长期记忆、人物画像与 Vue3 管理台，Docker Compose 一键启动。
+
 AstrBot 通用网关桥接插件（推荐唯一入口）。
 
 通过一个插件统一支持 **`openclaw`** 与 **`hermes`** 两种后端网关，避免同时维护/启用多个桥接插件。

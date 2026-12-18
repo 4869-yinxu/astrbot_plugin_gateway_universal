@@ -1,5 +1,12 @@
 # AstrBot OpenClaw Bridge 插件 (`astrbot_plugin_clawdbot_bridge`)
 
+> **新架构推荐：Lumina（直接替代 AstrBot + OpenClaw 桥接方案）**
+>
+> 如果你觉得 `OneBot -> AstrBot -> Bridge 插件 -> OpenClaw` 链路太长、双端配置麻烦或经常遇到版本兼容问题，推荐直接切换到我新做的一体化 QQ 智能体架构 **[Lumina](https://github.com/4869-yinxu/lumina)**：
+> - 直接接入 OneBot 11（[SnowLuma](https://github.com/4869-yinxu/SnowLuma)），不再需要 AstrBot + 外部 Gateway 双层套娃；
+> - 原生 ReAct 多步函数调用 Agent，内置 198 个 OneBot 动作（支持权限分级与语义按需检索挂载），原生支持 MCP、Skills、Plugins；
+> - 自带多模型供应商回退、定时任务、长期记忆知识库、用户画像和 Vue3 Web 管理台，Docker Compose 开箱即用。
+
 AstrBot 与 OpenClaw 的桥接插件，允许管理员通过 QQ 消息直接与 OpenClaw AI Agent 交互，执行系统管理、文档生成等任务。
 
 > 💡 **分支说明**：本分支为 OpenClaw 独立桥接插件（`astrbot_plugin_clawdbot_bridge`）。如需同时支持 `hermes` 与 `openclaw` 双后端及 L1 统一网关配置，也可使用默认 `master` 分支的 `astrbot_plugin_gateway_universal`（将 `gateway_backend` 设为 `"openclaw"`）。
