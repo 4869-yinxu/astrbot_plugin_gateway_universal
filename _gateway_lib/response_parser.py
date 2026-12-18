@@ -1,12 +1,12 @@
 """
-解析 OpenResponses 兼容 API 的 SSE / JSON 响应（与具体品牌无关）。
+解析 OpenResponses 与 OpenAI Chat Completions 兼容 API 的 SSE / JSON 响应（与具体品牌无关）。
 """
 
 from typing import Any
 
 
 class ResponseParser:
-    """OpenResponses 风格响应解析器"""
+    """OpenResponses / ChatCompletions 风格响应解析器"""
 
     @staticmethod
     def extract_text_from_output(output: list[dict[str, Any]]) -> str | None:
@@ -104,6 +104,25 @@ class ResponseParser:
             result["is_done"] = True
             error_obj = data.get("response", {}).get("error", {})
             result["error_message"] = error_obj.get("message", "Unknown error")
+
+        elif "choices" in data and isinstance(data["choices"], list) and data["choices"]:
+            choice = data["choices"][0]
+            if isinstance(choice, dict):
+                delta = choice.get("delta") or {}
+                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                    result["type"] = "response.output_text.delta"
+                    result["text"] = delta["content"]
+                elif isinstance(choice.get("message"), dict):
+                    msg_content = choice["message"].get("content")
+                    if isinstance(msg_content, str) and msg_content:
+                        result["type"] = "response.completed"
+                        result["text"] = msg_content
+                        result["is_done"] = True
+
+        elif "error" in data and isinstance(data["error"], dict):
+            result["is_error"] = True
+            result["is_done"] = True
+            result["error_message"] = data["error"].get("message", "Unknown error")
 
         return result
 

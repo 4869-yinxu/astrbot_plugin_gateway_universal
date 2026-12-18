@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 """
 通用网关桥接插件：通过配置 ``gateway_backend`` 选择 hermes 或 openclaw 行为；
-内置 ``_bridge_runtime``（OpenClaw 桥运行时）与 ``_gateway_lib``（L1 合并、``/v1/responses`` 客户端），
+内置 ``_bridge_runtime``（桥接运行时）与 ``_gateway_lib``（L1 合并、``/v1/responses`` 客户端），
 不依赖 ``astrbot_plugin_hermes_bridge`` / ``astrbot_plugin_clawdbot_bridge`` 目录。
-L1 统一配置见 ``data/config/gateway_bridges.json``，``active_profile_by_plugin`` 建议使用键 ``gateway_universal``。
-Hermes / OpenClaw 独立插件若仍启用，其 L1 合并与 HTTP 客户端亦从本目录 ``_gateway_lib`` 引用，请一并部署本插件目录。
 """
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import inspect
 import os
 from pathlib import Path
 import sys
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
 from urllib.request import Request, urlopen
 
@@ -30,10 +29,34 @@ from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.star_handler import star_handlers_registry
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from data.plugins.astrbot_plugin_gateway_universal._gateway_lib import (
-    ResponsesGatewayClient as _ResponsesGatewayClient,
-    merge_gateway_l1_into_l2,
-)
+
+def _load_gateway_lib():
+    """通过插件相对目录加载 _gateway_lib，避免安装目录名不一致时导致导入失败。"""
+    try:
+        from . import _gateway_lib as _gl  # type: ignore
+
+        return _gl
+    except Exception:
+        lib_dir = Path(__file__).resolve().parent / "_gateway_lib"
+        pkg_name = "_astrbot_gateway_universal_lib"
+        if pkg_name in sys.modules:
+            return sys.modules[pkg_name]
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            lib_dir / "__init__.py",
+            submodule_search_locations=[str(lib_dir)],
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Invalid spec for _gateway_lib: {lib_dir}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+_gateway_lib_mod = _load_gateway_lib()
+_ResponsesGatewayClient = _gateway_lib_mod.ResponsesGatewayClient
+merge_gateway_l1_into_l2 = _gateway_lib_mod.merge_gateway_l1_into_l2
 
 GATEWAY_UNIVERSAL_ID = "gateway_universal"
 
@@ -74,6 +97,7 @@ except Exception as e:  # pragma: no cover
         "gateway_universal: failed to load _bridge_runtime (copy from clawdbot bundle)."
     ) from e
 
+
 def _unwrap(value: Any) -> Any:
     if isinstance(value, dict) and "value" in value:
         return value["value"]
@@ -94,7 +118,10 @@ def _set_cfg(cfg: dict[str, Any], key: str, value: Any) -> None:
         cfg[key] = value
 
 
-def _is_url_reachable(base_url: str, timeout: float = 1.5) -> bool:
+def _is_url_reachable(base_url: str, timeout: float = 1.0) -> bool:
+    """安全探测 URL 是否可达：捕获所有网络/协议异常（包括 RemoteDisconnected），且将 HTTP 200..499 视为网关存活。"""
+    if not base_url or not isinstance(base_url, str):
+        return False
     checks = ["/health", "/"]
     normalized = base_url.rstrip("/")
     for path in checks:
@@ -103,7 +130,17 @@ def _is_url_reachable(base_url: str, timeout: float = 1.5) -> bool:
             with urlopen(req, timeout=timeout) as resp:  # nosec: B310
                 if 200 <= int(getattr(resp, "status", 0)) < 500:
                     return True
-        except (URLError, TimeoutError, ValueError):
+        except HTTPError as exc:
+            if 200 <= int(getattr(exc, "code", 0)) < 500:
+                return True
+        except (
+            URLError,
+            TimeoutError,
+            ValueError,
+            OSError,
+            http.client.HTTPException,
+            Exception,
+        ):
             continue
     return False
 
@@ -132,17 +169,20 @@ def _with_port(url: str, port: int) -> str:
 
 
 def _resolve_gateway_url(preferred_url: str) -> str:
-    if _is_url_reachable(preferred_url):
-        return preferred_url
-    parsed = urlparse(preferred_url)
-    current_port = parsed.port
-    candidates: list[str] = []
-    for port in (8642, 18789):
-        if port != current_port:
-            candidates.append(_with_port(preferred_url, port))
-    for candidate in candidates:
-        if _is_url_reachable(candidate):
-            return candidate
+    try:
+        if _is_url_reachable(preferred_url):
+            return preferred_url
+        parsed = urlparse(preferred_url)
+        current_port = parsed.port
+        candidates: list[str] = []
+        for port in (8642, 18789):
+            if port != current_port:
+                candidates.append(_with_port(preferred_url, port))
+        for candidate in candidates:
+            if _is_url_reachable(candidate):
+                return candidate
+    except Exception as exc:
+        logger.debug("[gateway_universal] 网关地址探测跳过 (%s): %s", preferred_url, exc)
     return preferred_url
 
 
@@ -177,9 +217,9 @@ def _disable_conflicting_gateway_handlers(this_module: str) -> None:
 
 @register(
     GATEWAY_UNIVERSAL_ID,
-    "a4869",
+    "4869-yinxu",
     "通用网关桥（hermes / openclaw），内置运行时，单配置文件可选 L1",
-    "1.0.0",
+    "1.1.0",
 )
 class GatewayUniversalBridge(_BaseBridge):
     """gateway_backend=hermes 时对齐 hermes_bridge；openclaw 时对齐 clawdbot_bridge。"""
@@ -205,7 +245,7 @@ class GatewayUniversalBridge(_BaseBridge):
             hermes_gateway_url = (
                 _unwrap(cfg.get("hermes_gateway_url"))
                 or _unwrap(cfg.get("clawdbot_gateway_url"))
-                or "http://host.docker.internal:18789"
+                or "http://host.docker.internal:8642"
             )
             hermes_agent_id = _unwrap(cfg.get("hermes_agent_id"))
             hermes_backup_agent_id = _unwrap(cfg.get("hermes_backup_agent_id"))
@@ -229,106 +269,120 @@ class GatewayUniversalBridge(_BaseBridge):
                 _set_cfg(cfg, "clawdbot_backup_agent_id", hermes_backup_agent_id)
             if hermes_gateway_auth_token:
                 _set_cfg(cfg, "gateway_auth_token", str(hermes_gateway_auth_token).strip())
-            if gateway_send_hermes_headers is not None:
-                _set_cfg(
-                    cfg,
-                    "gateway_send_openclaw_headers",
-                    bool(gateway_send_hermes_headers),
-                )
+            _set_cfg(
+                cfg,
+                "gateway_send_openclaw_headers",
+                bool(gateway_send_hermes_headers)
+                if gateway_send_hermes_headers is not None
+                else False,
+            )
             if not _unwrap(cfg.get("gateway_model_template")):
                 _set_cfg(cfg, "gateway_model_template", "hermes:{agent_id}")
         else:
+            if not _unwrap(cfg.get("clawdbot_agent_id")):
+                _set_cfg(cfg, "clawdbot_agent_id", "main")
             if not _unwrap(cfg.get("gateway_model_template")):
                 _set_cfg(cfg, "gateway_model_template", "openclaw:{agent_id}")
+            _set_cfg(cfg, "gateway_send_openclaw_headers", True)
             tok = _unwrap(cfg.get("gateway_auth_token"))
             if not (isinstance(tok, str) and tok.strip()):
                 env_t = (
-                    os.environ.get("HERMES_GATEWAY_AUTH_TOKEN", "").strip()
+                    os.environ.get("OPENCLAW_GATEWAY_TOKEN", "").strip()
+                    or os.environ.get("HERMES_GATEWAY_AUTH_TOKEN", "").strip()
                     or os.environ.get("API_SERVER_KEY", "").strip()
                 )
                 if env_t:
                     _set_cfg(cfg, "gateway_auth_token", env_t)
 
+        explicit_sw = _unwrap(cfg.get("switch_commands"))
+        if not isinstance(explicit_sw, list) or not explicit_sw:
+            _set_cfg(cfg, "switch_commands", ["/gateway", "/clawd", "/管理", "/clawdbot"])
+
         super().__init__(context, cfg)
 
-        if raw_backend == "hermes":
-            _tok = str(
+        default_mt = (
+            "hermes:{agent_id}" if raw_backend == "hermes" else "openclaw:{agent_id}"
+        )
+        _tok = str(
+            (
                 _unwrap(cfg.get("hermes_gateway_auth_token"))
-                or _unwrap(cfg.get("gateway_auth_token"))
-                or ""
-            ).strip()
-            if not _tok:
-                _tok = (
-                    os.environ.get("HERMES_GATEWAY_AUTH_TOKEN", "").strip()
-                    or os.environ.get("API_SERVER_KEY", "").strip()
-                )
-            if _tok:
-                self.gateway_auth_token = _tok
-                _mt = self._get_config("gateway_model_template", "hermes:{agent_id}")
-                _send_h = bool(self._get_config("gateway_send_openclaw_headers", True))
-                if _ResponsesGatewayClient is not None:
-                    self.client = _ResponsesGatewayClient(
-                        gateway_url=self.gateway_url,
-                        agent_id=self.agent_id,
-                        auth_token=_tok,
-                        timeout=int(self.timeout),
-                        model_template=str(_mt or "hermes:{agent_id}"),
-                        send_openclaw_headers=_send_h,
-                        log_prefix="[gateway_universal]",
-                    )
-                else:
-                    self.client = _bridge_mod.OpenClawClient(
-                        gateway_url=self.gateway_url,
-                        agent_id=self.agent_id,
-                        auth_token=_tok,
-                        timeout=int(self.timeout),
-                    )
-
-            admin_id_cfg = _unwrap(cfg.get("admin_qq_id"))
-            admin_ids_cfg = _unwrap(cfg.get("admin_qq_ids"))
-            if isinstance(admin_ids_cfg, str):
-                try:
-                    import json as _json
-
-                    admin_ids_cfg = _json.loads(admin_ids_cfg)
-                except Exception:
-                    admin_ids_cfg = []
-            if not isinstance(admin_ids_cfg, list):
-                admin_ids_cfg = []
-            if admin_id_cfg and str(admin_id_cfg) not in [str(x) for x in admin_ids_cfg]:
-                admin_ids_cfg.append(str(admin_id_cfg))
-            self._forced_admin_ids = [str(x) for x in admin_ids_cfg if str(x).strip()]
-            if self._forced_admin_ids:
-                self.admin_qq_ids = list(self._forced_admin_ids)
-                self.admin_qq_id = self._forced_admin_ids[0]
-
-            sw = self.command_handler.switch_commands
-            if not isinstance(sw, list) or not sw:
-                sw = ["/gateway", "/hermes", "/管理", "/clawdbot"]
-            else:
-                sw = list(sw)
-                bases = {str(c).lstrip("/").lower() for c in sw}
-                if "gateway" not in bases and "hermes" not in bases:
-                    sw.insert(0, "/gateway")
-            ex = self.command_handler.exit_commands
-            if not isinstance(ex, list) or not ex:
-                ex = list(
-                    getattr(
-                        _bridge_mod,
-                        "DEFAULT_EXIT_COMMANDS",
-                        ["/exit", "/退出", "/返回"],
-                    )
-                )
-            self.command_handler = _bridge_mod.CommandHandler(
-                switch_commands=sw,
-                exit_commands=ex,
+                if raw_backend == "hermes"
+                else ""
             )
+            or _unwrap(cfg.get("gateway_auth_token"))
+            or ""
+        ).strip()
+        if not _tok:
+            _tok = (
+                os.environ.get("OPENCLAW_GATEWAY_TOKEN", "").strip()
+                if raw_backend == "openclaw"
+                else ""
+            ) or (
+                os.environ.get("HERMES_GATEWAY_AUTH_TOKEN", "").strip()
+                or os.environ.get("API_SERVER_KEY", "").strip()
+            )
+        self.gateway_auth_token = _tok
+        _mt = self._get_config("gateway_model_template", default_mt)
+        _send_h = bool(
+            self._get_config(
+                "gateway_send_openclaw_headers", raw_backend == "openclaw"
+            )
+        )
+        if _ResponsesGatewayClient is not None:
+            self.client = _ResponsesGatewayClient(
+                gateway_url=self.gateway_url,
+                agent_id=self.agent_id,
+                auth_token=_tok,
+                timeout=int(self.timeout),
+                model_template=str(_mt or default_mt),
+                send_openclaw_headers=_send_h,
+                log_prefix="[gateway_universal]",
+            )
+
+        admin_id_cfg = _unwrap(cfg.get("admin_qq_id"))
+        admin_ids_cfg = _unwrap(cfg.get("admin_qq_ids"))
+        if isinstance(admin_ids_cfg, str):
+            try:
+                import json as _json
+
+                admin_ids_cfg = _json.loads(admin_ids_cfg)
+            except Exception:
+                admin_ids_cfg = []
+        if not isinstance(admin_ids_cfg, list):
+            admin_ids_cfg = []
+        if admin_id_cfg and str(admin_id_cfg) not in [str(x) for x in admin_ids_cfg]:
+            admin_ids_cfg.append(str(admin_id_cfg))
+        self._forced_admin_ids = [str(x) for x in admin_ids_cfg if str(x).strip()]
+        if self._forced_admin_ids:
+            self.admin_qq_ids = list(self._forced_admin_ids)
+            self.admin_qq_id = self._forced_admin_ids[0]
+
+        sw = self.command_handler.switch_commands
+        if not isinstance(sw, list) or not sw:
+            sw = ["/gateway", "/clawd", "/hermes", "/管理", "/clawdbot"]
+        else:
+            sw = list(sw)
+            bases = {str(c).lstrip("/").lower() for c in sw}
+            if "gateway" not in bases and "hermes" not in bases and "clawd" not in bases:
+                sw.insert(0, "/gateway")
+        ex = self.command_handler.exit_commands
+        if not isinstance(ex, list) or not ex:
+            ex = list(
+                getattr(
+                    _bridge_mod,
+                    "DEFAULT_EXIT_COMMANDS",
+                    ["/exit", "/退出", "/返回"],
+                )
+            )
+        self.command_handler = _bridge_mod.CommandHandler(
+            switch_commands=sw,
+            exit_commands=ex,
+        )
 
         _disable_conflicting_gateway_handlers(__name__)
 
     @property
     def _user_brand_display(self) -> str:
-        custom = _unwrap(getattr(self, "config", None) or {})
         if isinstance(self.config, dict):
             custom = _unwrap(self.config.get("user_brand_display"))
         else:
@@ -338,8 +392,8 @@ class GatewayUniversalBridge(_BaseBridge):
         return "Hermes" if self._gateway_backend == "hermes" else "OpenClaw"
 
     _AUTH_401_HINT = (
-        "\n\n提示：网关已校验 API 密钥。请在插件配置填写 token（与网关 API_SERVER_KEY 一致），"
-        "或设置环境变量 HERMES_GATEWAY_AUTH_TOKEN / API_SERVER_KEY。"
+        "\n\n提示：网关已校验 API 密钥。请在插件配置填写 token（与网关密钥一致），"
+        "或设置环境变量 HERMES_GATEWAY_AUTH_TOKEN / API_SERVER_KEY / OPENCLAW_GATEWAY_TOKEN。"
     )
 
     def _brand_user_facing_text(self, text: str) -> str:
@@ -370,7 +424,9 @@ class GatewayUniversalBridge(_BaseBridge):
         self, event: AstrMessageEvent, response_text: str, is_study_group: bool
     ):
         if self._gateway_backend != "hermes":
-            result = _BaseBridge._send_response(self, event, response_text, is_study_group)
+            result = _BaseBridge._send_response(
+                self, event, response_text, is_study_group
+            )
             if inspect.isasyncgen(result):
                 async for r in result:
                     yield r
@@ -381,9 +437,9 @@ class GatewayUniversalBridge(_BaseBridge):
                 "[gateway_universal] 学习群响应，私信管理员 %s",
                 self.admin_qq_id,
             )
-            group_id = str(event.group_id) if hasattr(event, "group_id") else "未知"
+            group_id = self._get_event_group_id(event) or "未知"
             sender_id = event.get_sender_id()
-            message = event.message_str.strip()
+            message = (event.message_str or "").strip()
             admin_message = (
                 f"[学习群 {self._user_brand_display}]\n群号: {group_id}\n发送者: {sender_id}\n"
                 f"原消息: {message[:100]}\n\n{response_text}"
@@ -392,7 +448,7 @@ class GatewayUniversalBridge(_BaseBridge):
                 session = MessageSession(
                     platform_name=event.get_platform_id(),
                     message_type=MessageType.FRIEND_MESSAGE,
-                    session_id=self.admin_qq_id,
+                    session_id=str(self.admin_qq_id),
                 )
                 await self.context.send_message(
                     session=session,
@@ -408,7 +464,7 @@ class GatewayUniversalBridge(_BaseBridge):
     def _is_admin(self, event) -> bool:
         sender_id = str(event.get_sender_id())
         if getattr(self, "_forced_admin_ids", None):
-            return sender_id in self._forced_admin_ids
+            return sender_id in self._forced_admin_ids or super()._is_admin(event)
         return super()._is_admin(event)
 
     if hasattr(_BaseBridge, "_process_openclaw_message"):

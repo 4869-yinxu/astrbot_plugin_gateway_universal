@@ -2,49 +2,69 @@
 
 AstrBot 通用网关桥接插件（推荐唯一入口）。
 
-通过一个插件统一支持 `hermes` / `openclaw` 两种后端行为，避免同时维护/启用多个桥接插件。
+通过一个插件统一支持 **`openclaw`** 与 **`hermes`** 两种后端网关，避免同时维护/启用多个桥接插件。
+
+> 💡 如果你只需要轻量独立的 OpenClaw 桥接插件，也可以切换到本仓库的 [`astrbot_plugin_clawdbot_bridge`](https://github.com/4869-yinxu/astrbot_plugin_gateway_universal/tree/astrbot_plugin_clawdbot_bridge) 分支。
 
 ---
 
-## 1. 功能清单（当前可用）
+## 1. 功能清单
 
-- `管理员专属`：仅管理员会触发桥接逻辑
-- `模式切换`：命令切到网关模式/退出模式
-- `会话隔离`：每个用户在群/私聊隔离；支持 `session <name>`
-- `工具执行`：透传到网关，支持工具调用结果回传
-- `流式响应`：SSE 解析并汇总完整文本
-- `状态可视化`：`status` / `config` / `init`
-- `初始化自检`：检查配置与网关连通性
-
----
-
-## 2. 插件定位
-
-- **单入口**：用 `gateway_backend` 切换 `hermes` 或 `openclaw`
-- **通用客户端**：内置 `/v1/responses` 客户端与 SSE 解析
-- **会话隔离**：按用户 + 群/私聊隔离会话，可切换会话名
-- **管理员控制**：仅管理员可切模式并转发网关消息
-- **状态自检**：支持 `status` / `config` / `init` 命令
+- **管理员专属**：仅管理员会触发桥接逻辑
+- **双后端支持**：`gateway_backend` 一键切换 `openclaw` 或 `hermes`
+- **模式切换**：支持进入/退出网关模式（兼容 AstrBot 剥离前导 `/` 唤醒前缀）
+- **会话隔离与共享**：按用户 + 群/私聊隔离会话，支持 `session <name>` 切换或与 OpenClaw WebUI 共享会话
+- **工具执行与流式响应**：优先通过 `/v1/responses` SSE 流式传输完整工具结果，自动兼容回退 `/v1/chat/completions`
+- **状态可视化与自检**：支持 `status` / `config` / `init`（一键检测连通性、`/v1/responses` 启用状态与 Token 认证）
 
 ---
 
-## 3. 目录结构
+## 2. 快速开始（OpenClaw 模式）
 
-- `main.py`: 插件主入口（注册名 `gateway_universal`）
-- `_bridge_runtime/`: 内置桥接运行时（命令、会话、消息流转）
-- `_gateway_lib/`: 公共能力（L1 合并、Responses 客户端、解析器）
-- `_conf_schema.json`: 配置字段定义
-- `metadata.yaml`: 插件元信息
+### 第一步：在 OpenClaw 中启用 `/v1/responses` HTTP 端点（必做！）
+
+OpenClaw Gateway **默认禁用** `POST /v1/responses`（未开启时会返回 `404 Not Found` 或旧版 `405 Method Not Allowed`）。
+
+编辑 `~/.openclaw/openclaw.json` 并重启 OpenClaw Gateway：
+
+```json
+{
+  "gateway": {
+    "auth": {
+      "token": "your-openclaw-token"
+    },
+    "http": {
+      "endpoints": {
+        "responses": {
+          "enabled": true
+        }
+      }
+    }
+  }
+}
+```
+
+### 第二步：配置本插件
+
+在 AstrBot WebUI 插件配置或 `AstrBot/data/config/astrbot_plugin_gateway_universal_config.json` 中设置：
+
+```json
+{
+  "gateway_backend": "openclaw",
+  "clawdbot_gateway_url": "http://host.docker.internal:18789",
+  "clawdbot_agent_id": "main",
+  "gateway_auth_token": "your-openclaw-token",
+  "switch_commands": ["/gateway", "/clawd", "/管理"],
+  "exit_commands": ["/exit", "/退出", "/返回"],
+  "timeout": 300
+}
+```
+
+> 说明：OpenClaw 默认智能体 ID 为 `main`。如果你在 `openclaw.json` 的 `agents.list` 中自定义了其他 `id`，请将 `clawdbot_agent_id` 填写为对应的 Agent ID。
 
 ---
 
-## 4. 快速开始（Hermes）
-
-配置文件：
-
-- `AstrBot/data/config/astrbot_plugin_gateway_universal_config.json`
-
-最小可用示例：
+## 3. 快速开始（Hermes 模式）
 
 ```json
 {
@@ -53,70 +73,44 @@ AstrBot 通用网关桥接插件（推荐唯一入口）。
   "hermes_agent_id": "clawdbotbot",
   "hermes_gateway_auth_token": "YOUR_API_SERVER_KEY",
   "gateway_model_template": "hermes:{agent_id}",
-  "admin_qq_id": "2337302325",
   "admin_qq_ids": ["2337302325"]
 }
 ```
 
-重启：
+---
 
-```bash
-bash AstrBot/scripts/restart-astrbot-only.sh
-```
+## 4. 两层密钥说明（Hermes / OpenClaw）
+
+链路为：`AstrBot -> Gateway (OpenClaw / Hermes) -> 上游模型 Provider`
+
+1. **网关访问密钥**（AstrBot -> Gateway）
+   - OpenClaw 模式：`gateway_auth_token`（对应 `openclaw.json` 的 `gateway.auth.token`）
+   - Hermes 模式：`hermes_gateway_auth_token`（对应 Hermes 的 `API_SERVER_KEY`）
+2. **上游模型密钥**（Gateway -> OpenAI / 智谱 / 阿里云等）
+   - 配置在 OpenClaw 或 Hermes 侧，不应填到 AstrBot 插件的网关 Token 中。
 
 ---
 
-## 5. 两层密钥（最容易混淆）
+## 5. 常用命令
 
-链路是：
+默认命令（可在 `switch_commands` / `exit_commands` 自定义）：
 
-`AstrBot -> Hermes Gateway -> 上游模型（阿里云/OpenAI 等）`
-
-因此有两层密钥：
-
-1. **网关访问密钥**（AstrBot -> Hermes）
-   - 插件字段：`hermes_gateway_auth_token`
-   - 通常对应 Hermes 的 `API_SERVER_KEY`
-2. **上游模型密钥**（Hermes -> Provider）
-   - 例如阿里云 `sk-...`
-   - 配置在 Hermes 侧，不应直接填到 AstrBot 插件 Bearer
+- 进入模式：`/gateway` 或 `/clawd` 或 `/管理`（可附带消息，如 `/clawd 帮我检查系统状态`）
+- 退出模式：`/exit`、`/退出`、`/返回`
+- 帮助：`/gateway help`（或 `/clawd help`）
+- 状态：`/gateway status`
+- 配置回显：`/gateway config`
+- 初始化自检：`/gateway init`
+- 会话切换：`/gateway session work`
 
 ---
 
-## 6. 常用命令
-
-默认命令（可配置）：
-
-- 进入模式：`/hermes`, `/管理`, `/clawdbot`
-- 退出模式：`/exit`, `/退出`, `/返回`
-- 帮助：`/hermes help`
-- 状态：`/hermes status`
-- 配置回显：`/hermes config`
-- 初始化检查：`/hermes init`
-- 会话切换：`/hermes session work`
-
----
-
-## 7. 配置项说明（重点）
-
-- `gateway_backend`: `hermes` 或 `openclaw`
-- `hermes_gateway_url`: Hermes 网关地址
-- `hermes_agent_id`: 目标 Agent ID
-- `hermes_gateway_auth_token`: 网关访问密钥
-- `gateway_model_template`: 如 `hermes:{agent_id}`
-- `gateway_send_hermes_headers`: 是否发送 `x-openclaw-*` 头
-- `switch_commands` / `exit_commands`: 切换与退出命令
-- `admin_qq_id` / `admin_qq_ids`: 管理员控制
-- `timeout`: 网关请求超时（建议 300）
-
----
-
-## 8. L1 统一配置（可选）
+## 6. L1 统一配置（可选）
 
 如使用 `data/config/gateway_bridges.json`：
 
 - `unified_gateway_config_path`: L1 文件绝对路径（可留空走默认）
-- `gateway_profile_id` / `active_gateway_profile`: 显式选 profile
+- `gateway_profile_id` / `active_gateway_profile`: 显式选择 profile
 
 profile 选择优先级：
 
@@ -126,51 +120,18 @@ profile 选择优先级：
 
 ---
 
-## 9. 常见问题排查
+## 7. 常见问题排查
 
-### 9.1 `401 invalid_api_key`
+### 7.1 `404` / `405 Method Not Allowed` / 未启用 HTTP API 端点
+- OpenClaw 默认未开启 `/v1/responses`，请确认 `~/.openclaw/openclaw.json` 已配置 `gateway.http.endpoints.responses.enabled: true` 并已重启 OpenClaw Gateway。
+- 运行 `/gateway init`（或 `/clawd init`）可直接检测 `/v1/responses` 端点与 Token 状态。
 
-- `hermes_gateway_auth_token` 与 Hermes `API_SERVER_KEY` 不一致
-- 把上游 `sk-...` 错填成网关 Bearer
+### 7.2 `401 Unauthorized` / `invalid_api_key`
+- 检查 `gateway_auth_token` / `hermes_gateway_auth_token` 是否与网关配置的认证密钥一致。
 
-### 9.2 `403 AllocationQuota.FreeTierOnly`
+### 7.3 Docker 容器无法连接宿主机 Gateway
+- macOS / Windows Docker Desktop 使用 `http://host.docker.internal:18789`。
+- Linux Docker 容器需添加 `--add-host=host.docker.internal:host-gateway`，且宿主机网关不能仅绑定 `127.0.0.1`（需绑定网桥 IP 或 `0.0.0.0` 并开启认证 Token）。
 
-- 上游模型平台免费额度耗尽或开启“仅免费模式”
-- 需要在模型平台开启按量计费/充值
-
-### 9.3 请求卡在 SSE
-
-- 查看日志是否有 `SSE 完成` 与 `成功获取响应`
-- 确认网关端是否正常返回流结束标记
-
-### 9.4 多桥接插件冲突
-
-- 建议只启用 `gateway_universal`
-- 同时启用 `hermes_bridge` / `clawdbot_bridge` 可能产生冲突
-
----
-
-## 10. 连通性验证（容器内）
-
-```bash
-docker exec astrbot /bin/sh -lc 'python - <<'"'"'PY'"'"'
-import json, urllib.request
-cfg = "/AstrBot/data/config/astrbot_plugin_gateway_universal_config.json"
-with open(cfg, "r", encoding="utf-8") as f:
-    c = json.load(f)
-url = c["hermes_gateway_url"].rstrip("/") + "/v1/responses"
-key = c["hermes_gateway_auth_token"]
-payload = {"model":"hermes:clawdbotbot","input":"返回ok","user":"healthcheck","stream":False}
-req = urllib.request.Request(
-    url,
-    data=json.dumps(payload).encode("utf-8"),
-    headers={"Content-Type":"application/json","Authorization":f"Bearer {key}"},
-    method="POST",
-)
-with urllib.request.urlopen(req, timeout=30) as r:
-    print("STATUS", r.status)
-PY'
-```
-
-`STATUS 200` 说明插件到网关链路打通。
-
+### 7.4 多桥接插件冲突
+- 建议只启用 `gateway_universal`；插件加载时会自动停用同进程的旧版 `hermes_bridge` / `clawdbot_bridge` 重复监听器以防冲突。

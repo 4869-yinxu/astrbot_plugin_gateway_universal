@@ -12,9 +12,15 @@ from astrbot.api.all import *
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, register
-from astrbot.core.message.message_event_result import MessageChain
-from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.platform.message_type import MessageType
+
+try:
+    from astrbot.core.message.message_event_result import MessageChain
+    from astrbot.core.platform.message_session import MessageSession
+    from astrbot.core.platform.message_type import MessageType
+except ImportError:  # pragma: no cover
+    MessageChain = None
+    MessageSession = None
+    MessageType = None
 
 from .commands import CommandHandler
 from .gateway import OpenClawClient
@@ -22,7 +28,7 @@ from .session import SessionManager
 
 # 默认配置
 DEFAULT_GATEWAY_URL = "http://host.docker.internal:18789"
-DEFAULT_AGENT_ID = "clawdbotbot"
+DEFAULT_AGENT_ID = "main"
 DEFAULT_TIMEOUT = 300
 DEFAULT_SWITCH_COMMANDS = ["/clawd", "/管理", "/clawdbot"]
 DEFAULT_EXIT_COMMANDS = ["/exit", "/退出", "/返回"]
@@ -31,9 +37,9 @@ DEFAULT_SESSION = "main"
 
 @register(
     "clawdbot_bridge",
-    "a4869",
+    "4869-yinxu",
     "AstrBot 与 OpenClaw 桥接插件，允许管理员通过 QQ 与 OpenClaw AI Agent 交互",
-    "1.4.0",
+    "1.5.0",
 )
 class ClawdbotBridge(Star):
     """AstrBot ↔ OpenClaw 桥接插件"""
@@ -49,14 +55,21 @@ class ClawdbotBridge(Star):
         timeout = self._get_config("timeout", DEFAULT_TIMEOUT)
         switch_commands = self._get_config("switch_commands", DEFAULT_SWITCH_COMMANDS)
         exit_commands = self._get_config("exit_commands", DEFAULT_EXIT_COMMANDS)
+        self.passthrough_commands = set(
+            str(x).strip().lstrip("/")
+            for x in (self._get_config("passthrough_commands", []) or [])
+            if str(x).strip()
+        )
         self.default_session = self._get_config("default_session", DEFAULT_SESSION)
         self.share_with_webui = self._get_config("share_with_webui", False)
         self.gateway_url = gateway_url
         self.timeout = timeout
         self.gateway_auth_token = auth_token
         self.agent_id = agent_id
-        self.study_groups = self._get_config("study_groups", [])
-        self.admin_qq_id = self._get_config("admin_qq_id", "")
+        self.study_groups = [
+            str(g) for g in (self._get_config("study_groups", []) or [])
+        ]
+        self.admin_qq_id = str(self._get_config("admin_qq_id", "") or "")
 
         # 初始化组件
         self.client = OpenClawClient(
@@ -84,6 +97,44 @@ class ClawdbotBridge(Star):
         return getattr(self.config, key, default)
 
     @staticmethod
+    def _get_event_message_type(event: AstrMessageEvent):
+        """兼容 AstrBot v4+ (event.get_message_type()) 与旧版 (event.message_type)"""
+        getter = getattr(event, "get_message_type", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                pass
+        return getattr(event, "message_type", None)
+
+    @staticmethod
+    def _get_event_group_id(event: AstrMessageEvent) -> str:
+        """兼容 AstrBot v4+ (event.get_group_id()) 与旧版 (event.group_id)"""
+        getter = getattr(event, "get_group_id", None)
+        if callable(getter):
+            try:
+                gid = getter()
+                if gid:
+                    return str(gid)
+            except Exception:
+                pass
+        raw_gid = getattr(event, "group_id", "")
+        return str(raw_gid) if raw_gid else ""
+
+    def _is_group_event(self, event: AstrMessageEvent) -> bool:
+        """判断事件是否为群聊消息"""
+        msg_type = self._get_event_message_type(event)
+        if msg_type is not None:
+            if msg_type == EventMessageType.GROUP_MESSAGE:
+                return True
+            if getattr(msg_type, "value", None) == getattr(
+                EventMessageType.GROUP_MESSAGE, "value", "GroupMessage"
+            ):
+                return True
+            return False
+        return bool(self._get_event_group_id(event))
+
+    @staticmethod
     def _mask_secret(secret: str) -> str:
         """脱敏敏感信息"""
         if not secret:
@@ -100,9 +151,7 @@ class ClawdbotBridge(Star):
             self.session_manager.get_session_name(session_id) or self.default_session
         )
         session_key = self.session_manager.get_session_key(session_id)
-        message_type = (
-            "群聊" if event.get_message_type() == MessageType.GROUP_MESSAGE else "私聊"
-        )
+        message_type = "群聊" if self._is_group_event(event) else "私聊"
         mode_text = "OpenClaw" if is_in_clawdbot else "AstrBot"
         shared_text = "是" if self.share_with_webui else "否"
         session_key_preview = self._mask_secret(session_key or "")
@@ -157,6 +206,13 @@ class ClawdbotBridge(Star):
         )
         checks.append(("Gateway 可达性", probe_result.get("ok", False)))
 
+        api_ready = probe_result.get("responses_api_ready")
+        if api_ready is not None:
+            checks.append(("/v1/responses 端点已启用", bool(api_ready)))
+        auth_ok = probe_result.get("auth_ok")
+        if auth_ok is not None:
+            checks.append(("Gateway Token 认证有效", bool(auth_ok)))
+
         current_session = (
             self.session_manager.get_session_name(session_id) or self.default_session
         )
@@ -173,6 +229,11 @@ class ClawdbotBridge(Star):
             if probe_result.get("status") is not None
             else "N/A"
         )
+        api_status_text = (
+            probe_result.get("responses_status")
+            if probe_result.get("responses_status") is not None
+            else "N/A"
+        )
         error_text = probe_result.get("error") or "(none)"
 
         detail_lines = "\n".join(
@@ -184,15 +245,19 @@ class ClawdbotBridge(Star):
             f"{detail_lines}\n"
             f"- 当前模式: {mode_text}\n"
             f"- 当前会话: {current_session}\n"
-            f"- Gateway 探测: status={status_text}, latency={latency_text}\n"
+            f"- Gateway 探测: status={status_text}, /v1/responses={api_status_text}, latency={latency_text}\n"
             f"- 错误信息: {error_text}"
         )
 
     def _is_admin(self, event: AstrMessageEvent) -> bool:
         """检查用户是否为管理员"""
         sender_id = str(event.get_sender_id())
-        admins = self.context.get_config().get("admins_id", [])
-        is_admin = sender_id in admins or "astrbot" in admins
+        admins = [str(x) for x in (self.context.get_config().get("admins_id", []) or [])]
+        is_admin = (
+            sender_id in admins
+            or "astrbot" in admins
+            or (bool(self.admin_qq_id) and sender_id == self.admin_qq_id)
+        )
         logger.debug(
             f"[clawdbot_bridge] 管理员检查: sender_id={sender_id}, admins={admins}, is_admin={is_admin}"
         )
@@ -200,14 +265,21 @@ class ClawdbotBridge(Star):
 
     def _is_study_group(self, event: AstrMessageEvent) -> bool:
         """检查是否为学习群"""
-        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+        if not self._is_group_event(event):
             return False
-        group_id = str(event.group_id) if hasattr(event, "group_id") else ""
-        is_study = group_id in self.study_groups
+        group_id = self._get_event_group_id(event)
+        is_study = bool(group_id) and group_id in self.study_groups
         logger.debug(
             f"[clawdbot_bridge] 学习群检查: group_id={group_id}, is_study={is_study}"
         )
         return is_study
+
+    def _is_passthrough_command(self, message: str) -> bool:
+        """检查是否为配置的透传命令（放行给其他插件处理）"""
+        if not self.passthrough_commands or not message:
+            return False
+        first_token = message.strip().split()[0].lstrip("/")
+        return first_token in self.passthrough_commands
 
     def _stop_event(self, event: AstrMessageEvent) -> None:
         """停止事件传播并禁止 LLM 调用"""
@@ -217,31 +289,53 @@ class ClawdbotBridge(Star):
         event.set_extra("skip_llm_hooks", True)
         event._has_send_oper = True
 
+    async def _send_private_admin_message(
+        self, event: AstrMessageEvent, admin_message: str
+    ) -> None:
+        """兼容 AstrBot v4+ MessageSession 与旧版 send_message 的管理员私信发送"""
+        if MessageSession is not None and MessageChain is not None and MessageType is not None:
+            platform_id_getter = getattr(event, "get_platform_id", None)
+            platform_id = (
+                platform_id_getter()
+                if callable(platform_id_getter)
+                else event.get_platform_name()
+            )
+            session = MessageSession(
+                platform_name=platform_id,
+                message_type=MessageType.FRIEND_MESSAGE,
+                session_id=str(self.admin_qq_id),
+            )
+            await self.context.send_message(
+                session=session,
+                message_chain=MessageChain([Plain(admin_message)]),
+            )
+            return
+
+        await self.context.send_message(
+            target_id=self.admin_qq_id,
+            message=[Plain(admin_message)],
+            message_type=EventMessageType.FRIEND_MESSAGE,
+        )
+
     async def _send_response(
         self, event: AstrMessageEvent, response_text: str, is_study_group: bool
     ):
         """发送响应：如果在学习群则私信管理员，否则正常回复"""
         if is_study_group and self.admin_qq_id:
             logger.info(f"[clawdbot_bridge] 学习群响应，私信管理员 {self.admin_qq_id}")
-            group_id = str(event.group_id) if hasattr(event, "group_id") else "未知"
+            group_id = self._get_event_group_id(event) or "未知"
             sender_id = event.get_sender_id()
             message = event.message_str.strip()
 
-            admin_message = f"[学习群 OpenClaw]\n群号: {group_id}\n发送者: {sender_id}\n原消息: {message[:100]}\n\n{response_text}"
+            admin_message = (
+                f"[学习群 OpenClaw]\n群号: {group_id}\n发送者: {sender_id}\n"
+                f"原消息: {message[:100]}\n\n{response_text}"
+            )
             try:
-                session = MessageSession(
-                    platform_name=event.get_platform_id(),
-                    message_type=MessageType.FRIEND_MESSAGE,
-                    session_id=self.admin_qq_id,
-                )
-                await self.context.send_message(
-                    session=session,
-                    message_chain=MessageChain([Plain(admin_message)]),
-                )
+                await self._send_private_admin_message(event, admin_message)
             except Exception as e:
                 logger.error(f"[clawdbot_bridge] 发送私信失败: {e}")
         else:
-            # 正常回复
             result = event.plain_result(response_text)
             event.set_result(result)
             yield result
@@ -249,10 +343,14 @@ class ClawdbotBridge(Star):
     @filter.event_message_type(EventMessageType.ALL, priority=sys.maxsize)
     async def handle_message(self, event: AstrMessageEvent, *args, **kwargs):
         """处理所有消息"""
-        raw_message = event.message_str.strip()
-        logger.info(
-            f"[clawdbot_bridge] 收到消息: '{raw_message[:100]}' from sender_id={event.get_sender_id()}"
+        raw_message = (event.message_str or "").strip()
+        logger.debug(
+            f"[clawdbot_bridge] 收到事件: '{raw_message[:100]}' from sender_id={event.get_sender_id()}"
         )
+
+        # 非文本事件（如表情包、图片、戳一戳等空 message_str）不拦截，避免报错“❌ 消息不能为空”
+        if not raw_message:
+            return
 
         # 检查管理员权限
         if not self._is_admin(event):
@@ -261,10 +359,6 @@ class ClawdbotBridge(Star):
         message = raw_message
         session_id = self.session_manager.get_session_id(event)
         is_in_clawdbot = self.session_manager.is_in_clawdbot_mode(session_id)
-
-        logger.debug(
-            f"[clawdbot_bridge] 消息长度: {len(message)}, 模式: {'OpenClaw' if is_in_clawdbot else 'AstrBot'}"
-        )
 
         # 解析命令
         cmd_type, extracted_msg = self.command_handler.parse_command(message)
@@ -275,6 +369,9 @@ class ClawdbotBridge(Star):
             or is_in_clawdbot
             or self.command_handler.is_help_command(message)
         )
+
+        if cmd_type == "none" and self._is_passthrough_command(message):
+            should_intercept = False
 
         if not should_intercept:
             return
@@ -335,7 +432,6 @@ class ClawdbotBridge(Star):
 
         # 处理切换命令
         if cmd_type == "switch":
-            # 根据配置选择 session key 格式
             if self.share_with_webui:
                 session_key = self.session_manager.get_shared_session_key(
                     self.agent_id, self.default_session
@@ -349,7 +445,6 @@ class ClawdbotBridge(Star):
                 session_id, session_key, self.default_session
             )
 
-            # 如果没有附带消息，只切换模式
             if not extracted_msg:
                 mode_hint = "（与 WebUI 共享）" if self.share_with_webui else ""
                 response_text = f"💡 已切换到 OpenClaw 模式{mode_hint}（会话: {self.default_session}）。发送消息即可与 OpenClaw 对话，使用 /退出 返回。"
@@ -359,7 +454,6 @@ class ClawdbotBridge(Star):
                     yield resp
                 return
 
-            # 发送消息到 OpenClaw
             if not is_study_group:
                 yield event.plain_result("🔄 正在连接 OpenClaw...")
 
@@ -372,7 +466,6 @@ class ClawdbotBridge(Star):
 
         # 处理会话切换命令
         if cmd_type == "session":
-            # 如果没有指定会话名称，显示当前会话
             if not extracted_msg:
                 current_session = self.session_manager.get_session_name(session_id)
                 response_text = f"📌 当前会话: {current_session or 'default'}"
@@ -382,9 +475,7 @@ class ClawdbotBridge(Star):
                     yield resp
                 return
 
-            # 切换到指定会话
             if is_in_clawdbot:
-                # 已在 OpenClaw 模式，直接切换会话
                 success = self.session_manager.set_session_name(
                     session_id,
                     extracted_msg,
@@ -402,7 +493,6 @@ class ClawdbotBridge(Star):
                 ):
                     yield resp
             else:
-                # 未在 OpenClaw 模式，进入模式并设置会话
                 if self.share_with_webui:
                     session_key = self.session_manager.get_shared_session_key(
                         self.agent_id, extracted_msg
@@ -426,15 +516,6 @@ class ClawdbotBridge(Star):
         if is_in_clawdbot:
             session_key = self.session_manager.get_session_key(session_id)
             if session_key:
-                # 验证消息不为空
-                if not message or not message.strip():
-                    logger.warning("[clawdbot_bridge] 收到空消息，跳过处理")
-                    async for resp in self._send_response(
-                        event, "❌ 消息不能为空", is_study_group
-                    ):
-                        yield resp
-                    return
-
                 response = await self.client.send_message(message, session_key)
                 async for resp in self._send_response(
                     event,

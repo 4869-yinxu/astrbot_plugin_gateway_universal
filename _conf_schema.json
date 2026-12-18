@@ -1,7 +1,7 @@
 {
   "gateway_backend": {
     "type": "string",
-    "description": "连接行为模式：hermes（与 hermes_bridge 插件一致：文案/Hermes 网关/Responses 客户端）或 openclaw（与 clawdbot_bridge 一致）。仅影响本插件内部映射与默认项。",
+    "description": "连接行为模式：hermes（Hermes 网关）或 openclaw（OpenClaw Gateway）。",
     "default": "hermes"
   },
   "unified_gateway_config_path": {
@@ -27,7 +27,7 @@
   "hermes_gateway_url": {
     "type": "string",
     "description": "hermes 模式：网关 URL（可被 L1 覆盖）",
-    "default": "http://host.docker.internal:18789"
+    "default": "http://host.docker.internal:8642"
   },
   "hermes_agent_id": {
     "type": "string",
@@ -51,12 +51,12 @@
   },
   "clawdbot_agent_id": {
     "type": "string",
-    "description": "openclaw 模式：Agent ID",
-    "default": "clawdbotbot"
+    "description": "openclaw 模式：Agent ID（OpenClaw 默认智能体为 main）",
+    "default": "main"
   },
   "gateway_auth_token": {
     "type": "string",
-    "description": "openclaw 模式：Bearer token",
+    "description": "openclaw 模式：Bearer token（对应 gateway.auth.token）",
     "default": ""
   },
   "gateway_model_template": {
@@ -72,12 +72,17 @@
   "switch_commands": {
     "type": "list",
     "description": "进入网关模式的命令",
-    "default": ["/gateway", "/管理"]
+    "default": ["/gateway", "/clawd", "/管理"]
   },
   "exit_commands": {
     "type": "list",
     "description": "退出命令",
     "default": ["/exit", "/退出", "/返回"]
+  },
+  "passthrough_commands": {
+    "type": "list",
+    "description": "在网关模式下仍放行给其他 AstrBot 插件处理的命令前缀列表",
+    "default": []
   },
   "timeout": {
     "type": "int",
